@@ -52,11 +52,15 @@ def basic_predict_step(model, input_tensors, **kwargs):
     output_mask = model.checkpoint.output_mask
 
     for j in range(1, multi_step_input):
-        assert input_prog[0, j] - input_prog[0, j - 1] == pytest.approx(torch.tensor([1.0, 1.0])), "prog step mismatch"
-        assert input_force[0, j - 1] / input_force[0, j] == pytest.approx(
+        assert (input_prog[0, j] - input_prog[0, j - 1]).detach() == pytest.approx(
+            torch.tensor([1.0, 1.0])
+        ), "prog step mismatch"
+        assert (input_force[0, j - 1] / input_force[0, j]).detach() == pytest.approx(
             torch.tensor([2.0, 2.0])
         ), "force step mismatch"
-        assert input_force[0, j] == pytest.approx(0.5 ** (input_prog[0, j])), "force out of sync with prog "
+        assert input_force[0, j].detach() == pytest.approx(
+            (0.5 ** input_prog[0, j]).detach()
+        ), "force out of sync with prog "
 
     output_prog = torch.full((input_tensor.shape[0], multi_step_output, input_tensor.shape[2]), np.nan)
 
@@ -197,3 +201,63 @@ def test_forecast(
 
     assert np.array(results_prog) == pytest.approx(expected_prog_output, abs=1e-4), "prog mismatch"
     assert np.array(results_diag) == pytest.approx(expected_diag_output, abs=1e-4), "diag mismatch"
+
+
+def test_forecast_keeps_inference_mode(
+    monkeypatch: pytest.MonkeyPatch,
+    forecast_runner_factory,
+):
+    """The existing state-based API must retain its inference-only behavior."""
+    runner = forecast_runner_factory()
+
+    def inference_predict_step(*args, **kwargs):
+        assert torch.is_inference_mode_enabled()
+        return basic_predict_step(*args, **kwargs)
+
+    monkeypatch.setattr(runner, "predict_step", inference_predict_step)
+    monkeypatch.setattr(runner, "mid_processors", defaultdict(list), raising=False)
+
+    input_prog = np.zeros((1, 2), dtype=np.float32)
+    input_force = np.ones((1, 2), dtype=np.float32)
+    input_tensor = np.stack([input_force, input_prog], axis=1)
+
+    list(
+        runner.forecast(
+            lead_time="1h",
+            input_tensors_numpy={"data": input_tensor},
+            input_states={"data": {"date": datetime(2020, 1, 1)}},
+        )
+    )
+
+
+def test_forecast_tensor_preserves_gradient_through_multiple_steps(
+    monkeypatch: pytest.MonkeyPatch,
+    forecast_runner_factory,
+):
+    """The final forecast must remain connected to the initial prognostic input."""
+    runner = forecast_runner_factory(multi_step_input=2, multi_step_output=1)
+    monkeypatch.setattr(runner, "predict_step", basic_predict_step)
+    monkeypatch.setattr(runner, "output_states_hook", lambda x: None)
+    monkeypatch.setattr(runner, "mid_processors", defaultdict(list), raising=False)
+
+    input_steps = np.arange(-1, 1, dtype=np.float32)
+    input_prog = np.broadcast_to(input_steps[:, np.newaxis], (2, 2))
+    input_force = np.broadcast_to((0.5**input_steps)[:, np.newaxis], (2, 2))
+    input_numpy = np.stack([input_force, input_prog], axis=1)
+    input_tensor = torch.from_numpy(np.swapaxes(input_numpy, -2, -1)[np.newaxis, ...]).requires_grad_(True)
+
+    forecasts = list(
+        runner.forecast_tensor(
+            lead_time="3h",
+            input_tensors={"data": input_tensor},
+            input_states={"data": {"date": datetime(2020, 1, 1)}},
+        )
+    )
+
+    assert [forecast.step for forecast in forecasts] == [timedelta(hours=i) for i in range(1, 4)]
+    final_interior_prog = forecasts[-1].predictions["data"][:, -1, 0, 0, 0].sum()
+    gradient = torch.autograd.grad(final_interior_prog, input_tensor)[0]
+
+    assert torch.isfinite(gradient).all()
+    assert gradient[0, -1, 0, 1] == pytest.approx(torch.tensor(1.0))
+    assert torch.count_nonzero(gradient) == 1

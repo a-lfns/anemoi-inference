@@ -16,6 +16,8 @@ import os
 import sys
 import warnings
 from collections.abc import Generator
+from contextlib import nullcontext
+from dataclasses import dataclass
 from functools import cached_property
 from typing import TYPE_CHECKING
 from typing import Any
@@ -59,6 +61,14 @@ if TYPE_CHECKING:
     from anemoi.inference.runners.parallel import ParallelRunnerMixin
 
 LOG = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class ForecastTensorStep:
+    """Graph-connected tensors produced at one forecast validity time."""
+
+    step: datetime.timedelta
+    predictions: dict[str, "torch.Tensor"]
 
 
 class RunnerClasses(BaseModel):
@@ -434,15 +444,66 @@ class Runner(Context):
         dict[str, State]
             The forecasted states for each dataset.
         """
+        for forecast in self._forecast(
+            lead_time=lead_time,
+            input_tensors=input_tensors_numpy,
+            input_states=input_states,
+            use_inference_mode=True,
+            return_tensor_steps=False,
+        ):
+            yield forecast
+
+    def forecast_tensor(
+        self,
+        lead_time: str | int | datetime.timedelta,
+        input_tensors: dict[str, "torch.Tensor"],
+        input_states: dict[str, State],
+    ) -> Generator[ForecastTensorStep, None, None]:
+        """Forecast from PyTorch inputs without selecting an autograd policy.
+
+        Callers may use this method under ``torch.inference_mode()`` for ordinary
+        tensor inference or with gradient recording enabled for sensitivity and
+        attribution workflows. Inputs and yielded predictions are never detached
+        or converted to NumPy by this method.
+        """
+        for forecast in self._forecast(
+            lead_time=lead_time,
+            input_tensors=input_tensors,
+            input_states=input_states,
+            use_inference_mode=False,
+            return_tensor_steps=True,
+        ):
+            yield forecast
+
+    def _forecast(
+        self,
+        lead_time: str | int | datetime.timedelta,
+        input_tensors: "dict[str, FloatArray | torch.Tensor]",
+        input_states: dict[str, State],
+        *,
+        use_inference_mode: bool,
+        return_tensor_steps: bool,
+    ) -> Generator[dict[str, State] | ForecastTensorStep, None, None]:
+        """Shared autoregressive rollout for state and tensor APIs."""
         # NOTE we are not using decorator of the top level function as we anticipate lazy torch load
-        with torch.inference_mode():
+        grad_context = torch.inference_mode() if use_inference_mode else nullcontext()
+        with grad_context:
             self.model.eval()
 
             # Create pytorch input tensor dict
-            input_tensors_torch = {
-                dataset: torch.from_numpy(np.swapaxes(input_tensor_numpy, -2, -1)[np.newaxis, ...]).to(self.device)
-                for dataset, input_tensor_numpy in input_tensors_numpy.items()
-            }
+            input_tensors_torch = {}
+            for dataset, input_tensor in input_tensors.items():
+                if isinstance(input_tensor, torch.Tensor):
+                    if input_tensor.ndim != 4:
+                        raise ValueError(
+                            f"[{dataset}] Tensor input must have dimensions "
+                            f"(batch, time, values, variables), got {input_tensor.shape}"
+                        )
+                    input_tensors_torch[dataset] = input_tensor.to(self.device)
+                else:
+                    input_tensors_torch[dataset] = torch.from_numpy(
+                        np.swapaxes(input_tensor, -2, -1)[np.newaxis, ...]
+                    ).to(self.device)
 
             lead_time = to_timedelta(lead_time)
 
@@ -482,14 +543,14 @@ class Runner(Context):
                         handler.trace.write_input_tensor(
                             dates[-1],
                             s,
-                            input_tensors_torch[dataset].cpu().numpy(),
+                            input_tensors_torch[dataset].detach().cpu().numpy(),
                             handler.metadata.variable_to_input_tensor_index,
                             self.checkpoint.timestep,
                         )
                 amp_ctx = torch.autocast(device_type=self.device.type, dtype=self.autocast)
 
                 # Predict next state of atmosphere
-                with torch.inference_mode(), amp_ctx, ProfilingLabel("Predict step", self.use_profiler), Timer(title):
+                with amp_ctx, ProfilingLabel("Predict step", self.use_profiler), Timer(title):
                     y_pred = self.predict_step(self.model, input_tensors_torch, fcstep=s, step=step, date=dates[-1])
 
                 # y_pred (batch, [time], ensemble, values, variables) -> outputs (time, values, variables)
@@ -504,6 +565,8 @@ class Runner(Context):
                         # pre-multistep models output (batch, ensemble, values, variables)
                         # add a time dimension of 1 for backwards compatibility
                         tensor = tensor.unsqueeze(1)
+
+                    y_pred[dataset] = tensor
 
                     outputs[dataset] = torch.squeeze(tensor, dim=(0, 2))  # shape: (time, values, variables)
 
@@ -534,20 +597,32 @@ class Runner(Context):
                                     ] = field
 
                             if (s == 0 and self.verbosity > 0) or self.verbosity > 1:
-                                handler._print_output_tensor(f"[{dataset}] Output tensor:", output.cpu().numpy())
+                                handler._print_output_tensor(
+                                    f"[{dataset}] Output tensor:", output.detach().cpu().numpy()
+                                )
 
                             if handler.trace:
                                 handler.trace.write_output_tensor(
                                     dates[i],
                                     s,
-                                    output.cpu().numpy(),
+                                    output.detach().cpu().numpy(),
                                     handler.metadata.output_tensor_index_to_variable,
                                     self.checkpoint.timestep,
                                 )
 
                     # we only need to check the first dataset's step as they should all be the same
                     if next(iter(new_states.values()))["step"] <= lead_time:
-                        yield new_states
+                        if return_tensor_steps:
+                            predictions = {
+                                dataset: prediction[:, i : i + 1]
+                                for dataset, prediction in y_pred.items()
+                            }
+                            yield ForecastTensorStep(
+                                step=next(iter(new_states.values()))["step"],
+                                predictions=predictions,
+                            )
+                        else:
+                            yield new_states
 
                 # No need to prepare next input tensor if we are at the last autoregressive step
                 if is_last_step:
