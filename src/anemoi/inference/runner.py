@@ -613,10 +613,7 @@ class Runner(Context):
                     # we only need to check the first dataset's step as they should all be the same
                     if next(iter(new_states.values()))["step"] <= lead_time:
                         if return_tensor_steps:
-                            predictions = {
-                                dataset: prediction[:, i : i + 1]
-                                for dataset, prediction in y_pred.items()
-                            }
+                            predictions = {dataset: prediction[:, i : i + 1] for dataset, prediction in y_pred.items()}
                             yield ForecastTensorStep(
                                 step=next(iter(new_states.values()))["step"],
                                 predictions=predictions,
